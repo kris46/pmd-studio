@@ -1,0 +1,1668 @@
+use std::borrow::Cow;
+
+use crate::ast::{Align, Attrs, Block, BlockKind, Cell, Inline, Join, TableRow};
+use crate::attrs::{parse_attrs, split_trailing_attrs};
+use crate::entities::unescaped;
+use crate::error::Error;
+use crate::inline::parse_inlines;
+
+/// Quotes, list items and directives nested deeper than this are an error.
+const MAX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    no: usize,
+    text: &'a str,
+}
+
+/// What is left of a line after the marks of the blocks that hold it.
+#[derive(Clone, Copy)]
+struct Rest<'a> {
+    /// The spaces that stand before `text`: what is left of a tab of which
+    /// a part was taken.
+    pad: usize,
+    /// The column that `text` starts in. A tab reaches the next column that
+    /// is a multiple of four.
+    col: usize,
+    text: &'a str,
+}
+
+impl<'a> Rest<'a> {
+    /// By how many columns the text is indented, and what follows the
+    /// spaces and tabs that indent it.
+    fn indent(self) -> (usize, Rest<'a>) {
+        let mut col = self.col;
+        let mut bytes = 0;
+        for byte in self.text.bytes() {
+            match byte {
+                b' ' => col += 1,
+                b'\t' => col += 4 - col % 4,
+                _ => break,
+            }
+            bytes += 1;
+        }
+        let text = &self.text[bytes..];
+        (self.pad + col - self.col, Rest { pad: 0, col, text })
+    }
+
+    /// What is left without `columns` columns of what indents it, or
+    /// without all of it if that is less.
+    fn skip(mut self, mut columns: usize) -> Rest<'a> {
+        let taken = self.pad.min(columns);
+        self.pad -= taken;
+        columns -= taken;
+        while columns > 0 {
+            let width = match self.text.as_bytes().first() {
+                Some(b' ') => 1,
+                Some(b'\t') => 4 - self.col % 4,
+                _ => break,
+            };
+            self.text = &self.text[1..];
+            self.col += width;
+            self.pad = width.saturating_sub(columns);
+            columns = columns.saturating_sub(width);
+        }
+        self
+    }
+
+    /// What follows a mark of `bytes` bytes that the text starts with.
+    fn after(self, bytes: usize) -> Rest<'a> {
+        let text = &self.text[bytes..];
+        let col = self.col + bytes;
+        Rest { pad: 0, col, text }
+    }
+}
+
+/// What a line that is not blank starts.
+enum Start<'a> {
+    /// The character of a code block's fence, how many open it, and its info string.
+    Fence(u8, usize, &'a str),
+    /// A line of this many colons: the first or the last of a directive.
+    Container(usize),
+    Leaf(String, Attrs),
+    Heading(u8, &'a str),
+    Rule,
+    Quote,
+    /// A list item: the mark of its list, its number, and the width of its marker.
+    Item(u8, Option<u64>, usize),
+    Paragraph,
+}
+
+/// A block that holds blocks and is still open.
+struct Holder {
+    kind: Holding,
+    /// The line it starts on.
+    line: usize,
+    blocks: Vec<Block>,
+    /// The mark of the list that the last of `blocks` is, while an item can
+    /// still join it.
+    list: Option<u8>,
+}
+
+enum Holding {
+    Body,
+    Quote,
+    /// A list item: the mark of its list, the number it is written with, and
+    /// by how many spaces its content is indented.
+    Item(u8, Option<u64>, usize),
+    Directive(String, Attrs),
+}
+
+/// The block that the lines go to, which holds no blocks.
+#[derive(Default)]
+enum Leaf<'a> {
+    #[default]
+    None,
+    /// The lines of a paragraph, as they are after the marks of what holds it.
+    Paragraph(Vec<Line<'a>>),
+    Code {
+        line: usize,
+        fence: (u8, usize),
+        /// By how many columns its first line is indented.
+        indent: usize,
+        info: &'a str,
+        lines: Vec<Cow<'a, str>>,
+    },
+    /// The rows of a table, the delimiter row among them.
+    Table(Vec<Line<'a>>),
+}
+
+/// Reads a body one line after another. `open` is the blocks that hold the
+/// next line, the body first and the innermost last, and `leaf` is the
+/// block of the innermost that is still taking lines.
+struct Reader<'a> {
+    open: Vec<Holder>,
+    leaf: Leaf<'a>,
+}
+
+pub(crate) fn parse_body(content: &str, first_line: usize) -> Result<Vec<Block>, Error> {
+    let mut reader = Reader {
+        open: vec![Holder {
+            kind: Holding::Body,
+            line: first_line,
+            blocks: Vec::new(),
+            list: None,
+        }],
+        leaf: Leaf::None,
+    };
+    if !content.is_empty() {
+        for (i, text) in content.split('\n').enumerate() {
+            reader.line(Line {
+                no: first_line + i,
+                text,
+            })?;
+        }
+    }
+    reader.close_to(1)?;
+    reader.close_leaf()?;
+    Ok(reader
+        .open
+        .pop()
+        .map(|body| body.blocks)
+        .unwrap_or_default())
+}
+
+impl<'a> Reader<'a> {
+    /// Reads one line.
+    fn line(&mut self, Line { no, text }: Line<'a>) -> Result<(), Error> {
+        // The open blocks that the line goes on, the body among them, and
+        // what is left of the line after their marks.
+        let mut rest = Rest {
+            pad: 0,
+            col: 0,
+            text,
+        };
+        let mut held = 1;
+        while held < self.open.len() {
+            match self.open[held].kind {
+                Holding::Quote => match quoted(rest) {
+                    Some(after) => rest = after,
+                    None => break,
+                },
+                Holding::Item(_, _, width) => {
+                    let blank = is_blank(rest.text);
+                    // An item starts with one blank line at most: a blank
+                    // line ends an item that holds nothing yet.
+                    let nothing = held + 1 == self.open.len()
+                        && self.open[held].blocks.is_empty()
+                        && matches!(self.leaf, Leaf::None);
+                    if blank && nothing {
+                        break;
+                    }
+                    if rest.indent().0 >= width {
+                        rest = rest.skip(width);
+                    } else if blank {
+                        rest = rest.indent().1;
+                    } else {
+                        break;
+                    }
+                }
+                Holding::Directive(..) | Holding::Body => {}
+            }
+            held += 1;
+        }
+        if held < self.open.len() {
+            // A line of a paragraph need not have the marks of what holds
+            // the paragraph: if it starts no block, the paragraph goes on.
+            if let Leaf::Paragraph(lines) = &mut self.leaf
+                && let Some(text) = goes_on(rest)
+            {
+                lines.push(Line { no, text });
+                return Ok(());
+            }
+            self.close_to(held)?;
+        }
+
+        if let Leaf::Code {
+            fence,
+            indent,
+            lines,
+            ..
+        } = &mut self.leaf
+        {
+            if is_closer(rest, fence.0, fence.1) {
+                let Leaf::Code {
+                    line, info, lines, ..
+                } = std::mem::take(&mut self.leaf)
+                else {
+                    unreachable!()
+                };
+                let kind = BlockKind::Code {
+                    info: unescaped(info),
+                    text: lines.join("\n"),
+                };
+                self.push(line, kind);
+            } else {
+                // What indents the first line of the block is not of its
+                // text, on any of its lines. Of a tab that is wider than
+                // what a line loses, the columns left are spaces of the text.
+                let line = rest.skip(*indent);
+                lines.push(match line.pad {
+                    0 => Cow::Borrowed(code_line(line.text)),
+                    pad => Cow::Owned(format!("{}{}", " ".repeat(pad), line.text)),
+                });
+            }
+            return Ok(());
+        }
+        if is_blank(rest.text) {
+            return self.close_leaf();
+        }
+        if let Leaf::Table(rows) = &mut self.leaf {
+            let (indent, row) = rest.indent();
+            if indent < 4 && row.text.starts_with('|') {
+                let text = row.text;
+                rows.push(Line { no, text });
+                return Ok(());
+            }
+            self.close_leaf()?;
+        }
+
+        // What the line starts. A quote and a list item start on the line
+        // what the rest of it starts.
+        loop {
+            let in_paragraph = matches!(self.leaf, Leaf::Paragraph(_));
+            // Up to three spaces before a block say nothing.
+            let (spaces, after) = rest.indent();
+            let t = after.text;
+            if spaces >= 4 {
+                // With four, the line starts no block. It is text of the
+                // paragraph that is open, and with none open it is where
+                // CommonMark reads a code block.
+                if !in_paragraph {
+                    return Err(Error::new(
+                        no,
+                        "bad-indent",
+                        "a line indented by four spaces or more, or by a tab, goes on with a paragraph and starts no block: there are no indented code blocks",
+                    ));
+                }
+                self.text(Line { no, text: t });
+                return Ok(());
+            }
+            if in_paragraph && let Some(level) = underline(t) {
+                // A line of `=` or of `-` under the text makes it a heading.
+                let Leaf::Paragraph(lines) = std::mem::take(&mut self.leaf) else {
+                    unreachable!()
+                };
+                let text = joined(&lines);
+                let (content, attrs) = split_trailing_attrs(text.trim_end());
+                let kind = BlockKind::Heading {
+                    level,
+                    attrs,
+                    content: parse_inlines(content),
+                };
+                self.push(lines[0].no, kind);
+                return Ok(());
+            }
+            match start_of(t, in_paragraph) {
+                Start::Fence(ch, n, info) => {
+                    self.close_leaf()?;
+                    self.leaf = Leaf::Code {
+                        line: no,
+                        fence: (ch, n),
+                        indent: spaces,
+                        info,
+                        lines: Vec::new(),
+                    };
+                }
+                Start::Container(n) if t[n..].trim().is_empty() => {
+                    self.close_leaf()?;
+                    let closed = self
+                        .open
+                        .pop_if(|top| matches!(top.kind, Holding::Directive(..)));
+                    let Some(Holder {
+                        kind: Holding::Directive(name, attrs),
+                        line,
+                        blocks: mut children,
+                        ..
+                    }) = closed
+                    else {
+                        return Err(Error::new(
+                            no,
+                            "bad-directive",
+                            "this line closes a directive, but none is open",
+                        ));
+                    };
+                    if name == "table" {
+                        children.iter_mut().for_each(join_cells);
+                    }
+                    let kind = BlockKind::Directive {
+                        name,
+                        attrs,
+                        children,
+                    };
+                    self.push(line, kind);
+                }
+                Start::Container(n) => {
+                    let (name, attrs) = directive_head(&t[n..]).ok_or_else(|| {
+                        Error::new(no, "bad-directive", "expected `::: name {attributes}`")
+                    })?;
+                    self.close_leaf()?;
+                    self.hold(Holding::Directive(name, attrs), no)?;
+                }
+                Start::Leaf(name, attrs) => {
+                    self.close_leaf()?;
+                    let kind = BlockKind::Directive {
+                        name,
+                        attrs,
+                        children: Vec::new(),
+                    };
+                    self.push(no, kind);
+                }
+                Start::Heading(level, text) => {
+                    self.close_leaf()?;
+                    let (content, attrs) = split_trailing_attrs(text);
+                    let kind = BlockKind::Heading {
+                        level,
+                        attrs,
+                        content: parse_inlines(without_closing(content)),
+                    };
+                    self.push(no, kind);
+                }
+                Start::Rule => {
+                    self.close_leaf()?;
+                    self.push(no, BlockKind::Rule);
+                }
+                Start::Quote => {
+                    self.close_leaf()?;
+                    self.hold(Holding::Quote, no)?;
+                    rest = after.after(1).skip(1);
+                    if !is_blank(rest.text) {
+                        continue;
+                    }
+                }
+                Start::Item(mark, number, width) => {
+                    self.close_leaf()?;
+                    // The content of the item is as far in as the text
+                    // after the marker is, which starts one to four columns
+                    // after it. With more, or with nothing on the line, the
+                    // content starts one column after the marker.
+                    let after = after.after(width);
+                    let (more, text) = after.indent();
+                    let (more, next) = match more {
+                        1..=4 if !text.text.is_empty() => (more, text),
+                        _ => (1, after.skip(1)),
+                    };
+                    self.hold(Holding::Item(mark, number, spaces + width + more), no)?;
+                    rest = next;
+                    if !is_blank(rest.text) {
+                        continue;
+                    }
+                }
+                Start::Paragraph => self.text(Line { no, text: t }),
+            }
+            return Ok(());
+        }
+    }
+
+    /// Adds a line of text to the paragraph that is open, or opens one. A
+    /// delimiter row under lines that all start with a pipe makes a table of
+    /// them, and what the paragraph has above them stays a paragraph.
+    fn text(&mut self, line: Line<'a>) {
+        let Leaf::Paragraph(lines) = &mut self.leaf else {
+            self.leaf = Leaf::Paragraph(vec![line]);
+            return;
+        };
+        lines.push(line);
+        let piped = |line: &&Line<'_>| line.text.starts_with('|');
+        if !piped(&&line) || delimiter_row(line.text).is_none() {
+            return;
+        }
+        // The rows above it: looked for once, since they end in a table.
+        let above = lines.iter().rev().skip(1).take_while(piped).count();
+        if above > 0 {
+            let rows = lines.split_off(lines.len() - above - 1);
+            if !lines.is_empty() {
+                let lines = std::mem::take(lines);
+                self.paragraph(&lines);
+            }
+            self.leaf = Leaf::Table(rows);
+        }
+    }
+
+    /// Adds a block to the innermost open block.
+    fn push(&mut self, line: usize, kind: BlockKind) {
+        if let Some(top) = self.open.last_mut() {
+            top.blocks.push(Block { line, kind });
+            top.list = None;
+        }
+    }
+
+    fn paragraph(&mut self, lines: &[Line<'a>]) {
+        let text = joined(lines);
+        // The spaces that end a line stay, but for the last line: two or
+        // more of them before a line end are a hard break.
+        let kind = BlockKind::Paragraph(parse_inlines(text.trim_end()));
+        self.push(lines[0].no, kind);
+    }
+
+    /// Opens a block that holds blocks.
+    fn hold(&mut self, kind: Holding, line: usize) -> Result<(), Error> {
+        if self.open.len() > MAX_DEPTH {
+            return Err(Error::new(
+                line,
+                "too-deep",
+                format!("blocks are nested more than {MAX_DEPTH} levels deep"),
+            ));
+        }
+        self.open.push(Holder {
+            kind,
+            line,
+            blocks: Vec::new(),
+            list: None,
+        });
+        Ok(())
+    }
+
+    /// Ends the block that is taking lines. A code block ends only with its
+    /// closing line, so ending one here is an error.
+    fn close_leaf(&mut self) -> Result<(), Error> {
+        match std::mem::take(&mut self.leaf) {
+            Leaf::None => {}
+            Leaf::Paragraph(lines) => self.paragraph(&lines),
+            Leaf::Code { line, .. } => {
+                return Err(Error::new(
+                    line,
+                    "unclosed-fence",
+                    "code block is never closed",
+                ));
+            }
+            Leaf::Table(rows) => {
+                let (kind, _) = parse_table(&rows, 0)?;
+                self.push(rows[0].no, kind);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the open blocks beyond the first `held`. A directive ends only
+    /// with its closing line, so ending one here is an error.
+    fn close_to(&mut self, held: usize) -> Result<(), Error> {
+        while self.open.len() > held.max(1) {
+            self.close_leaf()?;
+            let Some(Holder {
+                kind, line, blocks, ..
+            }) = self.open.pop()
+            else {
+                break;
+            };
+            match kind {
+                Holding::Body => {}
+                Holding::Quote => self.push(line, BlockKind::Quote(blocks)),
+                Holding::Item(mark, start, _) => {
+                    let Some(top) = self.open.last_mut() else {
+                        break;
+                    };
+                    // Items are of one list as long as their marks are the same.
+                    match top.blocks.last_mut() {
+                        Some(Block {
+                            kind: BlockKind::List { items, .. },
+                            ..
+                        }) if top.list == Some(mark) => items.push(blocks),
+                        _ => {
+                            let items = vec![blocks];
+                            top.blocks.push(Block {
+                                line,
+                                kind: BlockKind::List { start, items },
+                            });
+                            top.list = Some(mark);
+                        }
+                    }
+                }
+                Holding::Directive(name, _) => {
+                    return Err(Error::new(
+                        line,
+                        "unclosed-directive",
+                        format!("`{name}` directive is never closed"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The lines of a paragraph as one text.
+fn joined(lines: &[Line<'_>]) -> String {
+    let texts: Vec<&str> = lines.iter().map(|line| line.text).collect();
+    texts.join("\n")
+}
+
+/// What follows the `>` of a quote and the space after it, on a line that
+/// has the mark with no more than three spaces before it.
+fn quoted(rest: Rest<'_>) -> Option<Rest<'_>> {
+    let (indent, mark) = rest.indent();
+    (indent < 4 && mark.text.starts_with('>')).then(|| mark.after(1).skip(1))
+}
+
+/// The text of a line that lacks the marks of an open block, if the line
+/// goes on with the paragraph in it: one that is not blank and starts no
+/// block. Indented by four columns or more, a line starts none.
+fn goes_on(rest: Rest<'_>) -> Option<&str> {
+    let (indent, Rest { text, .. }) = rest.indent();
+    let on = !text.is_empty() && (indent >= 4 || matches!(start_of(text, false), Start::Paragraph));
+    on.then_some(text)
+}
+
+/// Decides what a line starts that is not blank and has no indentation.
+/// Inside a paragraph, an ordered list interrupts only when it starts at 1,
+/// so "1986. A year" stays text, and an item with nothing after its marker
+/// does not interrupt at all.
+fn start_of(t: &str, in_paragraph: bool) -> Start<'_> {
+    if let Some((ch, n, info)) = fence_open(t) {
+        return Start::Fence(ch, n, info);
+    }
+    let colons = run(t, b':');
+    if colons >= 3 {
+        return Start::Container(colons);
+    }
+    if colons == 2
+        && t[2..].starts_with(' ')
+        && let Some((name, attrs)) = directive_head(&t[2..])
+    {
+        return Start::Leaf(name, attrs);
+    }
+    if let Some((level, rest)) = heading(t) {
+        return Start::Heading(level, rest);
+    }
+    if is_rule(t) {
+        return Start::Rule;
+    }
+    if t.starts_with('>') {
+        return Start::Quote;
+    }
+    if let Some((mark, number, width)) = list_marker(t) {
+        let empty = is_blank(&t[width..]);
+        if !in_paragraph || !empty && number.is_none_or(|n| n == 1) {
+            return Start::Item(mark, number, width);
+        }
+    }
+    Start::Paragraph
+}
+
+/// The level of the heading that a line under a paragraph makes of it: 1 for
+/// a line of `=` and 2 for a line of `-`, of any length.
+fn underline(t: &str) -> Option<u8> {
+    let t = t.trim_end_matches([' ', '\t']);
+    let of = |ch: u8| !t.is_empty() && t.bytes().all(|b| b == ch);
+    if of(b'=') {
+        Some(1)
+    } else {
+        of(b'-').then_some(2)
+    }
+}
+
+/// A rule: three or more hyphens, asterisks or underscores, all the same,
+/// and nothing else on the line but spaces and tabs.
+fn is_rule(t: &str) -> bool {
+    let mut marks = t.bytes().filter(|b| !matches!(b, b' ' | b'\t'));
+    match marks.next() {
+        Some(first @ (b'-' | b'*' | b'_')) => {
+            let mut count = 1;
+            marks.all(|mark| {
+                count += 1;
+                mark == first
+            }) && count >= 3
+        }
+        _ => false,
+    }
+}
+
+fn is_blank(t: &str) -> bool {
+    t.bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+fn run(t: &str, ch: u8) -> usize {
+    t.bytes().take_while(|&b| b == ch).count()
+}
+
+/// A line of a code block as the block holds it. A line that begins with
+/// backslashes and then `%PMD:` holds one backslash fewer, which is how a
+/// code block shows a section marker.
+fn code_line(t: &str) -> &str {
+    let slashes = run(t, b'\\');
+    if slashes > 0 && t[slashes..].starts_with("%PMD:") {
+        &t[1..]
+    } else {
+        t
+    }
+}
+
+/// The line that opens a code block: three or more backticks or tildes, then
+/// an info string, which holds no backtick after backticks. It gives the
+/// character, how many there are, and the info string.
+fn fence_open(t: &str) -> Option<(u8, usize, &str)> {
+    let ch = *t.as_bytes().first().filter(|b| matches!(b, b'`' | b'~'))?;
+    let n = run(t, ch);
+    let info = t[n..].trim();
+    (n >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, n, info))
+}
+
+/// A line that closes a code block opened by `n` of `ch`: at least as many
+/// of them, with no more than three spaces before them and nothing else.
+fn is_closer(rest: Rest<'_>, ch: u8, n: usize) -> bool {
+    let (indent, Rest { text, .. }) = rest.indent();
+    let t = text.trim_end();
+    indent < 4 && t.len() >= n && run(t, ch) == t.len()
+}
+
+/// The level of a heading and what follows its hashes: a space or a tab
+/// and the rest of the line, or nothing.
+fn heading(t: &str) -> Option<(u8, &str)> {
+    let n = run(t, b'#');
+    let rest = &t[n..];
+    let starts = rest.is_empty() || rest.starts_with([' ', '\t']);
+    ((1..=6).contains(&n) && starts).then(|| (n as u8, rest.trim_matches([' ', '\t'])))
+}
+
+/// The text of a heading without the hashes that close it: a run of them at
+/// its end, with a space or a tab before it or with nothing.
+fn without_closing(text: &str) -> &str {
+    let before = text.trim_end_matches('#');
+    if before.is_empty() || before.len() < text.len() && before.ends_with([' ', '\t']) {
+        before.trim_end_matches([' ', '\t'])
+    } else {
+        text
+    }
+}
+
+/// Parses the `name {attributes}` that follows a directive's colons.
+fn directive_head(rest: &str) -> Option<(String, Attrs)> {
+    let rest = rest.trim();
+    let (name, tail) = rest.split_at(rest.find([' ', '{']).unwrap_or(rest.len()));
+    let b = name.as_bytes();
+    let valid = b.first().is_some_and(u8::is_ascii_lowercase)
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-');
+    if !valid {
+        return None;
+    }
+    let tail = tail.trim();
+    let attrs = if tail.is_empty() {
+        Attrs::default()
+    } else {
+        parse_attrs(tail)?
+    };
+    Some((name.to_string(), attrs))
+}
+
+/// A list marker at the start of `t`, which a space, a tab or the end of
+/// the line follows: its character, which is the one after the digits if it
+/// has a number, the number, and its width. Items are of one list as long as
+/// their markers have the same character.
+fn list_marker(t: &str) -> Option<(u8, Option<u64>, usize)> {
+    let b = t.as_bytes();
+    let ends = |at: usize| matches!(b.get(at), None | Some(b' ' | b'\t'));
+    if let Some(mark @ (b'-' | b'*' | b'+')) = b.first()
+        && ends(1)
+    {
+        return Some((*mark, None, 1));
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if let Some(mark @ (b'.' | b')')) = b.get(digits)
+        && (1..=9).contains(&digits)
+        && ends(digits + 1)
+    {
+        return Some((*mark, t[..digits].parse().ok(), digits + 1));
+    }
+    None
+}
+
+/// Splits `| a | b |` into trimmed cells. `\|` does not split. An attribute
+/// block may follow the last pipe.
+///
+/// A block is tried only after a pipe, and a failed try stops at the first
+/// thing that is not attribute syntax, which is no later than the next pipe
+/// outside a quoted value. So the tries on one line add up to its length.
+fn split_row(t: &str) -> Option<(Vec<&str>, Attrs)> {
+    let t = t.trim_end();
+    let b = t.as_bytes();
+    if b.len() < 2 || b[0] != b'|' {
+        return None;
+    }
+    let mut cells = Vec::new();
+    let mut start = 1;
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'|' => {
+                cells.push(t[start..i].trim());
+                start = i + 1;
+                i += 1;
+                let rest = t[start..].trim_start();
+                if rest.starts_with('{')
+                    && let Some(attrs) = parse_attrs(rest)
+                {
+                    return Some((cells, attrs));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (start == b.len()).then_some((cells, Attrs::default()))
+}
+
+/// Parses `|:---|---:|` into column alignments.
+fn delimiter_row(t: &str) -> Option<Vec<Align>> {
+    let (cells, attrs) = split_row(t)?;
+    if attrs != Attrs::default() {
+        return None;
+    }
+    cells
+        .iter()
+        .map(|cell| {
+            let left = cell.starts_with(':');
+            let right = cell.len() > 1 && cell.ends_with(':');
+            let dashes = &cell[usize::from(left)..cell.len() - usize::from(right)];
+            if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
+                return None;
+            }
+            Some(match (left, right) {
+                (true, true) => Align::Center,
+                (true, false) => Align::Left,
+                (false, true) => Align::Right,
+                (false, false) => Align::None,
+            })
+        })
+        .collect()
+}
+
+fn cell(text: &str) -> Cell {
+    let mut content = parse_inlines(text);
+    pipes_in_code(&mut content);
+    let plain = match content.as_slice() {
+        [] => true,
+        [Inline::Text(read)] => read == text,
+        _ => false,
+    };
+    Cell {
+        content,
+        plain,
+        join: None,
+    }
+}
+
+/// In a cell, `\|` is a pipe in a code span too. The row was split at the
+/// pipes with no backslash before them, so a code span has no other way to
+/// hold one.
+fn pipes_in_code(content: &mut [Inline]) {
+    for inline in content {
+        match inline {
+            Inline::Code(code) => *code = code.replace("\\|", "|"),
+            Inline::Emph(content)
+            | Inline::Strong(content)
+            | Inline::Link { content, .. }
+            | Inline::Directive { content, .. } => pipes_in_code(content),
+            _ => {}
+        }
+    }
+}
+
+/// In a `table` directive, a cell that holds only `<` or `^` joins the cell
+/// before it or above it: section 3.5 of `SPEC.md`.
+fn join_cells(block: &mut Block) {
+    let BlockKind::Table { head, rows, .. } = &mut block.kind else {
+        return;
+    };
+    for cell in head.iter_mut().chain(rows).flat_map(|row| &mut row.cells) {
+        cell.join = match cell.text() {
+            Some("<") => Some(Join::Before),
+            Some("^") => Some(Join::Above),
+            _ => continue,
+        };
+        cell.content.clear();
+    }
+}
+
+fn parse_table(lines: &[Line<'_>], start: usize) -> Result<(BlockKind, usize), Error> {
+    fn bad(line: usize, message: String) -> Error {
+        Error::new(line, "bad-table", message)
+    }
+    let row = |l: Line<'_>, columns: Option<usize>| -> Result<TableRow, Error> {
+        let (cells, attrs) = split_row(l.text).ok_or_else(|| {
+            let message = "a table row starts with `|`, and ends with `|` or with an attribute block after it";
+            bad(l.no, message.to_string())
+        })?;
+        if let Some(columns) = columns
+            && cells.len() != columns
+        {
+            let message = format!(
+                "row has {} cells but the table has {columns} columns",
+                cells.len()
+            );
+            return Err(bad(l.no, message));
+        }
+        Ok(TableRow {
+            line: l.no,
+            attrs,
+            cells: cells.into_iter().map(cell).collect(),
+        })
+    };
+
+    // The first delimiter row after the first row ends the header rows.
+    let mut head = Vec::new();
+    let mut j = start;
+    let align = loop {
+        match delimiter_row(lines[j].text) {
+            Some(align) if j > start => break align,
+            _ => head.push((lines[j], row(lines[j], None)?)),
+        }
+        j += 1;
+    };
+    for (line, row) in &head {
+        if row.cells.len() != align.len() {
+            let message = format!(
+                "row has {} cells but the delimiter row has {}",
+                row.cells.len(),
+                align.len()
+            );
+            return Err(bad(line.no, message));
+        }
+    }
+    let head = head.into_iter().map(|(_, row)| row).collect();
+    let mut rows = Vec::new();
+    j += 1;
+    while j < lines.len() && lines[j].text.starts_with('|') {
+        rows.push(row(lines[j], Some(align.len()))?);
+        j += 1;
+    }
+    Ok((BlockKind::Table { align, head, rows }, j))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<BlockKind> {
+        parse_body(src, 1)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.kind)
+            .collect()
+    }
+
+    fn code_of(src: &str) -> (&'static str, usize) {
+        let e = parse_body(src, 1).unwrap_err();
+        (e.code, e.line)
+    }
+
+    fn t(s: &str) -> Inline {
+        Inline::Text(s.to_string())
+    }
+
+    fn para(s: &str) -> BlockKind {
+        BlockKind::Paragraph(vec![t(s)])
+    }
+
+    fn block(line: usize, kind: BlockKind) -> Block {
+        Block { line, kind }
+    }
+
+    #[test]
+    fn headings_with_attributes() {
+        let blocks = kinds("# Title {#top .cover}\n###### Deep\n#hashtag");
+        let BlockKind::Heading {
+            level: 1,
+            attrs,
+            content,
+        } = &blocks[0]
+        else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(
+            (attrs.id.as_deref(), attrs.classes.as_slice()),
+            (Some("top"), ["cover".to_string()].as_slice())
+        );
+        assert_eq!(content, &[t("Title")]);
+        assert!(matches!(&blocks[1], BlockKind::Heading { level: 6, .. }));
+        assert_eq!(blocks[2], para("#hashtag"));
+    }
+
+    #[test]
+    fn a_line_under_a_paragraph_makes_it_a_heading() {
+        let heading = |level: u8, content: Vec<Inline>, id: Option<&str>| BlockKind::Heading {
+            level,
+            attrs: Attrs {
+                id: id.map(str::to_string),
+                ..Attrs::default()
+            },
+            content,
+        };
+        assert_eq!(
+            kinds("Title {#top}\n=====\n\nPart\nin two lines\n-\ntext\n---\n\n---\n==="),
+            [
+                heading(1, vec![t("Title")], Some("top")),
+                heading(
+                    2,
+                    vec![t("Part"), Inline::SoftBreak, t("in two lines")],
+                    None
+                ),
+                heading(2, vec![t("text")], None),
+                BlockKind::Rule,
+                para("==="),
+            ]
+        );
+        // Not under a list item, a quote or a heading, and not after a blank line.
+        let item = BlockKind::List {
+            start: None,
+            items: vec![vec![block(1, para("a"))]],
+        };
+        assert_eq!(kinds("- a\n---"), [item, BlockKind::Rule]);
+        assert_eq!(
+            kinds("# a\n==="),
+            [heading(1, vec![t("a")], None), para("===")]
+        );
+        assert_eq!(kinds("a\n\n==="), [para("a"), para("===")]);
+        assert_eq!(
+            kinds("a\n= ="),
+            [BlockKind::Paragraph(vec![
+                t("a"),
+                Inline::SoftBreak,
+                t("= =")
+            ])]
+        );
+    }
+
+    #[test]
+    fn hashes_close_a_heading_and_a_heading_can_be_empty() {
+        let heading = |level: u8, text: &str, id: Option<&str>| BlockKind::Heading {
+            level,
+            attrs: Attrs {
+                id: id.map(str::to_string),
+                ..Attrs::default()
+            },
+            content: if text.is_empty() {
+                vec![]
+            } else {
+                vec![t(text)]
+            },
+        };
+        for (line, level, text, id) in [
+            ("# foo #", 1, "foo", None),
+            ("## foo ####   ", 2, "foo", None),
+            ("# foo#", 1, "foo#", None),
+            ("# C#", 1, "C#", None),
+            ("### foo ### b", 3, "foo ### b", None),
+            (r"# foo \#", 1, "foo #", None),
+            (r"## foo #\##", 2, "foo ###", None),
+            ("#\tfoo", 1, "foo", None),
+            ("#", 1, "", None),
+            ("## ", 2, "", None),
+            ("### ###", 3, "", None),
+            ("# foo ## {#a}", 1, "foo", Some("a")),
+            ("# foo {#a}", 1, "foo", Some("a")),
+        ] {
+            assert_eq!(kinds(line), [heading(level, text, id)], "{line:?}");
+        }
+        // After a run that closes the heading, braces are text.
+        assert_eq!(kinds("# foo {#a} #"), [heading(1, "foo {#a}", None)]);
+        assert_eq!(kinds("####### foo"), [para("####### foo")]);
+    }
+
+    #[test]
+    fn paragraphs_and_interruptions() {
+        assert_eq!(
+            kinds("Items:\n- a\n- b\n\nIt was\n1986. A great year\n2. still text"),
+            [
+                para("Items:"),
+                BlockKind::List {
+                    start: None,
+                    items: vec![vec![block(2, para("a"))], vec![block(3, para("b"))]]
+                },
+                BlockKind::Paragraph(vec![
+                    t("It was"),
+                    Inline::SoftBreak,
+                    t("1986. A great year"),
+                    Inline::SoftBreak,
+                    t("2. still text")
+                ]),
+            ]
+        );
+        // An item with nothing in it does not interrupt a paragraph.
+        let lines = vec![
+            t("text"),
+            Inline::SoftBreak,
+            t("+"),
+            Inline::SoftBreak,
+            t("1."),
+        ];
+        assert_eq!(kinds("text\n+\n1."), [BlockKind::Paragraph(lines)]);
+        assert_eq!(
+            kinds("-\n1."),
+            [
+                BlockKind::List {
+                    start: None,
+                    items: vec![vec![]]
+                },
+                BlockKind::List {
+                    start: Some(1),
+                    items: vec![vec![]]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bullet_is_a_hyphen_an_asterisk_or_a_plus_sign() {
+        let list = |lines: &[(usize, &str)]| BlockKind::List {
+            start: None,
+            items: lines
+                .iter()
+                .map(|(line, text)| vec![block(*line, para(text))])
+                .collect(),
+        };
+        // Another bullet starts another list, with a blank line or with none.
+        assert_eq!(
+            kinds("* a\n* b\n+ c\n\n+ d\n\n- e"),
+            [
+                list(&[(1, "a"), (2, "b")]),
+                list(&[(3, "c"), (5, "d")]),
+                list(&[(7, "e")])
+            ]
+        );
+        assert_eq!(kinds("text\n* a"), [para("text"), list(&[(2, "a")])]);
+        // So does the other mark after a number.
+        let numbered = |start: u64, line: usize, text: &str| BlockKind::List {
+            start: Some(start),
+            items: vec![vec![block(line, para(text))]],
+        };
+        assert_eq!(
+            kinds("1. a\n2) b\n\n3. c"),
+            [
+                numbered(1, 1, "a"),
+                numbered(2, 2, "b"),
+                numbered(3, 4, "c")
+            ]
+        );
+        // With no space after it, an asterisk or a plus sign is text.
+        assert_eq!(
+            kinds("*a* and\n+1"),
+            [BlockKind::Paragraph(vec![
+                Inline::Emph(vec![t("a")]),
+                t(" and"),
+                Inline::SoftBreak,
+                t("+1")
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_code_block_is_between_backticks_or_tildes() {
+        let code = |info: &str, text: &str| BlockKind::Code {
+            info: info.to_string(),
+            text: text.to_string(),
+        };
+        // A longer line of the same character closes it, and the other does not.
+        assert_eq!(kinds("```\na\n~~~\n`````"), [code("", "a\n~~~")]);
+        assert_eq!(
+            kinds("~~~~ a `b`\n```\n~~~\n~~~~~~"),
+            [code("a `b`", "```\n~~~")]
+        );
+        // Backticks with a backtick in what follows them open no code block.
+        assert_eq!(kinds("``` a`b"), [para("``` a`b")]);
+        assert_eq!(code_of("~~~\ncode\n```"), ("unclosed-fence", 1));
+        // A directive is not closed by colons in a code block of either kind.
+        let note = kinds("::: note\n~~~\n:::\n~~~\n:::");
+        assert!(
+            matches!(&note[..], [BlockKind::Directive { children, .. }] if children.len() == 1)
+        );
+    }
+
+    #[test]
+    fn a_rule_is_three_or_more_of_one_mark() {
+        for rule in [
+            "---",
+            "***",
+            "___",
+            "- - -",
+            "*  *  *",
+            "_\t_\t_",
+            "----------",
+            "--- ",
+        ] {
+            assert_eq!(kinds(rule), [BlockKind::Rule], "{rule:?}");
+        }
+        for text in ["--", "-*-", "--- a", "+++", "==="] {
+            assert_eq!(kinds(text), [para(text)], "{text:?}");
+        }
+        // A rule ends a paragraph and a list, and is no item of the list.
+        let item = |line: usize, text: &str| BlockKind::List {
+            start: None,
+            items: vec![vec![block(line, para(text))]],
+        };
+        assert_eq!(
+            kinds("text\n***\n- a\n- - -\n- b"),
+            [
+                para("text"),
+                BlockKind::Rule,
+                item(3, "a"),
+                BlockKind::Rule,
+                item(5, "b")
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_and_loose_lists() {
+        let src = "1. one\n\n   more\n   - inner\n     ```\n     code\n     ```\n2. two\n\nafter";
+        assert_eq!(
+            kinds(src),
+            [
+                BlockKind::List {
+                    start: Some(1),
+                    items: vec![
+                        vec![
+                            block(1, para("one")),
+                            block(3, para("more")),
+                            block(
+                                4,
+                                BlockKind::List {
+                                    start: None,
+                                    items: vec![vec![
+                                        block(4, para("inner")),
+                                        block(
+                                            5,
+                                            BlockKind::Code {
+                                                info: String::new(),
+                                                text: "code".to_string()
+                                            }
+                                        )
+                                    ]]
+                                }
+                            ),
+                        ],
+                        vec![block(8, para("two"))],
+                    ]
+                },
+                para("after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_blocks_keep_their_text() {
+        assert_eq!(
+            kinds("````rust\n```\n  # not a heading\n%literal\n````\n---"),
+            [
+                BlockKind::Code {
+                    info: "rust".to_string(),
+                    text: "```\n  # not a heading\n%literal".to_string()
+                },
+                BlockKind::Rule
+            ]
+        );
+    }
+
+    #[test]
+    fn a_code_block_shows_a_section_marker() {
+        let code = |src: &str| match kinds(src).remove(0) {
+            BlockKind::Code { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(code("```\n\\%PMD:end\n```"), "%PMD:end");
+        assert_eq!(code("```\n\\\\%PMD:end\n```"), "\\%PMD:end");
+        // Only at the start of a line, and only before a marker.
+        assert_eq!(
+            code("```\n \\%PMD:end\n\\%PM\n\\x\n```"),
+            " \\%PMD:end\n\\%PM\n\\x"
+        );
+        // In a list item too, where the line could stand as it is.
+        assert_eq!(
+            kinds("- ```\n  \\%PMD:body\n  %PMD:end\n  ```"),
+            [BlockKind::List {
+                start: None,
+                items: vec![vec![block(
+                    1,
+                    BlockKind::Code {
+                        info: String::new(),
+                        text: "%PMD:body\n%PMD:end".to_string()
+                    }
+                )]]
+            }]
+        );
+    }
+
+    #[test]
+    fn a_blank_code_line_in_a_list_item_keeps_its_spaces() {
+        let item = |src: &str| match kinds(src).remove(0) {
+            BlockKind::List { mut items, .. } => items.remove(0).remove(0).kind,
+            other => panic!("{other:?}"),
+        };
+        let code = |text: &str| BlockKind::Code {
+            info: String::new(),
+            text: text.to_string(),
+        };
+        assert_eq!(item("- ```\n  a\n     \n  b\n  ```"), code("a\n   \nb"));
+        assert_eq!(
+            item("1. ```\n   a\n    \n\n \n   b\n   ```"),
+            code("a\n \n\n\nb")
+        );
+        // Between blocks the spaces say nothing.
+        assert_eq!(kinds("- a\n    \n  b"), kinds("- a\n\n  b"));
+    }
+
+    #[test]
+    fn a_paragraph_goes_on_without_the_marks_of_what_holds_it() {
+        let two = || BlockKind::Paragraph(vec![t("a"), Inline::SoftBreak, t("b")]);
+        assert_eq!(kinds("> a\nb"), [BlockKind::Quote(vec![block(1, two())])]);
+        assert_eq!(
+            kinds("- a\nb"),
+            [BlockKind::List {
+                start: None,
+                items: vec![vec![block(1, two())]]
+            }]
+        );
+        // Through more than one of them.
+        let inner = BlockKind::List {
+            start: Some(1),
+            items: vec![vec![block(1, BlockKind::Quote(vec![block(1, two())]))]],
+        };
+        assert_eq!(
+            kinds("> 1. > a\nb"),
+            [BlockKind::Quote(vec![block(1, inner.clone())])]
+        );
+        assert_eq!(
+            kinds("> 1. > a\n> b"),
+            [BlockKind::Quote(vec![block(1, inner)])]
+        );
+        // Not after a blank line, and not into anything but a paragraph.
+        assert_eq!(
+            kinds("> a\n\nb"),
+            [BlockKind::Quote(vec![block(1, para("a"))]), para("b")]
+        );
+        assert_eq!(kinds("> # a\nb").len(), 2);
+        assert_eq!(code_of("> ```\nb"), ("unclosed-fence", 1));
+        // A line that starts a block starts it, whatever could not
+        // interrupt the paragraph where it is: a list that starts at 2,
+        // an item with nothing in it.
+        assert_eq!(kinds("> a\n---").len(), 2);
+        assert_eq!(kinds("> a\n# b").len(), 2);
+        assert_eq!(kinds("> a\n2. b").len(), 2);
+        assert_eq!(kinds("> a\n-").len(), 2);
+        assert_eq!(kinds("- a\n- b\nc\n- d"), kinds("- a\n- b\n  c\n- d"));
+        // Under such a line, a line of `=` makes no heading: it is text.
+        assert_eq!(
+            kinds("> a\nb\n==="),
+            [BlockKind::Quote(vec![block(
+                1,
+                BlockKind::Paragraph(vec![
+                    t("a"),
+                    Inline::SoftBreak,
+                    t("b"),
+                    Inline::SoftBreak,
+                    t("===")
+                ])
+            )])]
+        );
+    }
+
+    #[test]
+    fn up_to_three_spaces_before_a_block_say_nothing() {
+        assert_eq!(kinds("   # a"), kinds("# a"));
+        assert_eq!(kinds(" ---"), [BlockKind::Rule]);
+        assert_eq!(kinds("  a\n b"), kinds("a\nb"));
+        assert_eq!(kinds("a\n   ==="), kinds("a\n==="));
+        assert_eq!(kinds("  > a\n   > b\n > # c"), kinds("> a\n> b\n> # c"));
+        assert_eq!(kinds(">  a\n>   - b"), kinds("> a\n> - b"));
+        assert_eq!(
+            kinds("  | a |\n |---|\n   | 1 |"),
+            kinds("| a |\n|---|\n| 1 |")
+        );
+        assert_eq!(
+            kinds("  ::: note\n a\n   :::\n :: page-break"),
+            kinds("::: note\na\n:::\n:: page-break")
+        );
+    }
+
+    #[test]
+    fn a_line_of_a_paragraph_is_indented_by_any_number_of_spaces() {
+        let text = |lines: &[&str]| {
+            let mut content = Vec::new();
+            for line in lines {
+                if !content.is_empty() {
+                    content.push(Inline::SoftBreak);
+                }
+                content.push(t(line));
+            }
+            [BlockKind::Paragraph(content)]
+        };
+        // Four spaces or more start no block, so the paragraph goes on.
+        assert_eq!(kinds("a\n        b\n    # c"), text(&["a", "b", "# c"]));
+        assert_eq!(kinds("a\n    ---\n    - b"), text(&["a", "---", "- b"]));
+        assert_eq!(kinds("> a\n      b"), kinds("> a\n> b"));
+        assert_eq!(kinds("- a\n       b"), kinds("- a\n  b"));
+        // With fewer the line starts what it would start with none.
+        assert_eq!(kinds("a\n   # b"), kinds("a\n# b"));
+    }
+
+    #[test]
+    fn the_spaces_before_a_code_block_are_not_of_its_text() {
+        let code = |text: &str| {
+            [BlockKind::Code {
+                info: String::new(),
+                text: text.to_string(),
+            }]
+        };
+        assert_eq!(kinds("  ```\n  a\n b\n    c\n   ```"), code("a\nb\n  c"));
+        assert_eq!(kinds("```\n  a\n ```"), code("  a"));
+        // Four spaces before the backticks, and the line is text of the block.
+        assert_eq!(kinds("```\na\n    ```\n```"), code("a\n    ```"));
+    }
+
+    #[test]
+    fn the_content_of_an_item_is_as_far_in_as_its_marker_and_as_wide() {
+        let list = |items: &[&str]| BlockKind::List {
+            start: None,
+            items: items
+                .iter()
+                .map(|item| vec![block(1, para(item))])
+                .collect(),
+        };
+        // Items of one list need not start in one column.
+        assert_eq!(kinds(" - a\n  - b\n- c"), kinds("- a\n- b\n- c"));
+        // What is further in than the content is in the item.
+        assert_eq!(kinds("- a\n    - b"), kinds("- a\n  - b"));
+        assert_eq!(kinds("- a\n\n   b"), kinds("- a\n\n  b"));
+        assert_eq!(kinds("  1. a\n\n     b"), kinds("1. a\n\n   b"));
+        // What is less far in is not.
+        assert_eq!(kinds("- a\n\n b"), [list(&["a"]), para("b")]);
+        assert_eq!(kinds("  - a\n\n   b"), [list(&["a"]), para("b")]);
+    }
+
+    #[test]
+    fn the_content_of_an_item_starts_where_its_text_does() {
+        let item = |blocks: &[(usize, &str)]| BlockKind::List {
+            start: None,
+            items: vec![
+                blocks
+                    .iter()
+                    .map(|(line, text)| block(*line, para(text)))
+                    .collect(),
+            ],
+        };
+        // Up to four spaces after the marker, and the content is that far in.
+        assert_eq!(kinds("-   a\n\n    b"), [item(&[(1, "a"), (3, "b")])]);
+        assert_eq!(kinds("-   a\n\n   b"), [item(&[(1, "a")]), para("b")]);
+        assert_eq!(kinds("-    a\n\n      b"), [item(&[(1, "a"), (3, "b")])]);
+        assert_eq!(kinds(" 1.  a\n\n     b"), kinds("1. a\n\n   b"));
+        // With nothing after the marker, it starts one space after it.
+        assert_eq!(kinds("-\n  a\n\n  b"), [item(&[(2, "a"), (4, "b")])]);
+        assert_eq!(kinds("-   \n  a"), [item(&[(2, "a")])]);
+    }
+
+    #[test]
+    fn a_blank_line_ends_an_item_that_holds_nothing() {
+        let empty = BlockKind::List {
+            start: None,
+            items: vec![vec![]],
+        };
+        assert_eq!(kinds("-\n\n  a"), [empty.clone(), para("a")]);
+        assert_eq!(kinds("-\n   \n  a"), [empty, para("a")]);
+        // The next item is of the same list.
+        let two = BlockKind::List {
+            start: None,
+            items: vec![vec![], vec![block(3, para("a"))]],
+        };
+        assert_eq!(kinds("-\n\n- a"), [two]);
+        // A marker with spaces after it and no text is as one with nothing,
+        // and it does not interrupt a paragraph.
+        assert_eq!(
+            kinds("a\n*   "),
+            [BlockKind::Paragraph(vec![
+                t("a"),
+                Inline::SoftBreak,
+                t("*")
+            ])]
+        );
+    }
+
+    #[test]
+    fn a_tab_reaches_the_next_column_that_is_a_multiple_of_four() {
+        // A tab at the start of a line is four columns of indentation.
+        assert_eq!(kinds("  - a\n\n\tb"), kinds("  - a\n\n    b"));
+        assert_eq!(kinds("a\n\t# b"), kinds("a\n    # b"));
+        // Each block takes of a tab the columns that are its own.
+        assert_eq!(
+            kinds(" - a\n   - b\n\t - c"),
+            kinds(" - a\n   - b\n     - c")
+        );
+        // After a marker and after `>`, a tab is the spaces to its column.
+        assert_eq!(kinds("-\ta\n\n\tb"), kinds("-   a\n\n    b"));
+        assert_eq!(kinds("1.\ta\n\n\tb"), kinds("1.  a\n\n    b"));
+        assert_eq!(kinds(">\ta\n>\t# b"), kinds("> a\n> # b"));
+        assert_eq!(kinds(">\t- a\n>\t  b"), kinds("> - a\n>   b"));
+        // In a code block, what is left of a tab is spaces of the text, and
+        // a tab that is whole stays a tab.
+        let code = |text: &str| BlockKind::Code {
+            info: String::new(),
+            text: text.to_string(),
+        };
+        let list = BlockKind::List {
+            start: None,
+            items: vec![vec![block(1, code("  a\n\tb\nc\td"))]],
+        };
+        assert_eq!(kinds("- ```\n\ta\n  \tb\n  c\td\n  ```"), [list]);
+        assert_eq!(
+            kinds("  ```\n\ta\n \tb\n\t```\n```"),
+            [code("  a\n  b\n  ```")]
+        );
+    }
+
+    #[test]
+    fn quotes() {
+        assert_eq!(
+            kinds("> # Q\n>\n> text\n\nafter"),
+            [
+                BlockKind::Quote(vec![
+                    block(
+                        1,
+                        BlockKind::Heading {
+                            level: 1,
+                            attrs: Attrs::default(),
+                            content: vec![t("Q")]
+                        }
+                    ),
+                    block(3, para("text")),
+                ]),
+                para("after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn tables() {
+        let blocks = kinds("| a | b | c | d |\n|---|:--|--:|:-:|\n| 1 | x \\| y | `z` |  |\ntext");
+        let BlockKind::Table { align, head, rows } = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(
+            align,
+            &[Align::None, Align::Left, Align::Right, Align::Center]
+        );
+        assert_eq!(head.len(), 1);
+        assert_eq!((head[0].line, head[0].cells.len()), (1, 4));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, 3);
+        let cells: Vec<_> = rows[0].cells.iter().map(|cell| &cell.content).collect();
+        assert_eq!(
+            cells,
+            [
+                &vec![t("1")],
+                &vec![t("x | y")],
+                &vec![Inline::Code("z".to_string())],
+                &vec![]
+            ]
+        );
+        // Only the first and the last are written as the text they hold.
+        let texts: Vec<_> = rows[0].cells.iter().map(Cell::text).collect();
+        assert_eq!(texts, [Some("1"), None, None, Some("")]);
+        assert_eq!(blocks[1], para("text"));
+        assert_eq!(kinds("| just text"), [para("| just text")]);
+    }
+
+    #[test]
+    fn a_code_span_in_a_cell_holds_a_pipe() {
+        let cells = |src: &str| match kinds(src).remove(0) {
+            BlockKind::Table { rows, .. } => rows[0]
+                .cells
+                .iter()
+                .map(|cell| cell.content.clone())
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let code = |s: &str| Inline::Code(s.to_string());
+        assert_eq!(
+            cells("| a | b |\n|--|--|\n| `x \\| y` | *`\\|\\|`* \\| |"),
+            [
+                vec![code("x | y")],
+                vec![Inline::Emph(vec![code("||")]), t(" |")]
+            ]
+        );
+        // One backslash goes with each pipe, and the others stay.
+        assert_eq!(
+            cells("| a |\n|--|\n| `\\\\\\|` `\\n` |"),
+            [vec![code("\\\\|"), t(" "), code("\\n")]]
+        );
+        // Outside a table a backslash in a code span is part of the code.
+        assert_eq!(
+            kinds("`a\\|b`"),
+            [BlockKind::Paragraph(vec![code("a\\|b")])]
+        );
+    }
+
+    #[test]
+    fn a_table_row_may_end_with_an_attribute_block() {
+        let src =
+            "| a | b | {.head}\n|---|---|\n| 1 | {x} |\n| 2 | 3 | {#sum .total note=\"a | b\"}\n";
+        let blocks = kinds(src);
+        let BlockKind::Table { head, rows, .. } = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(head[0].attrs.classes, ["head"]);
+        // A block that is not the last thing on the line is a cell's text.
+        assert_eq!(rows[0].attrs, Attrs::default());
+        assert_eq!(rows[0].cells[1].content, [t("{x}")]);
+        let attrs = &rows[1].attrs;
+        assert_eq!(
+            (attrs.id.as_deref(), attrs.classes.as_slice()),
+            (Some("sum"), ["total".to_string()].as_slice())
+        );
+        assert_eq!(attrs.pairs, [("note".to_string(), "a | b".to_string())]);
+        assert_eq!(rows[1].cells.len(), 2);
+
+        // The delimiter row has none, and a block needs a pipe before it.
+        let blocks = kinds("| a |\n|---| {.x}\n");
+        assert!(matches!(blocks[0], BlockKind::Paragraph(_)));
+        assert_eq!(code_of("| a |\n|---|\n| 1 | {.x} y"), ("bad-table", 3));
+        assert_eq!(code_of("| a |\n|---|\n| 1 | {.x"), ("bad-table", 3));
+    }
+
+    #[test]
+    fn the_rows_above_the_delimiter_row_are_header_rows() {
+        let blocks = kinds("text\n| a | b |\n| c | d |\n|---|---|\n| 1 | 2 |\n|---|---|\n");
+        assert_eq!(blocks[0], para("text"));
+        let BlockKind::Table { head, rows, .. } = &blocks[1] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(head.len(), 2);
+        assert_eq!(head[1].cells[1].content, [t("d")]);
+        // Only the first delimiter row is one. A later one is a row of dashes.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].cells[0].content, [t("---")]);
+
+        // A first row may look like a delimiter row, and is a header row.
+        let blocks = kinds("|---|\n|---|\n");
+        assert!(matches!(&blocks[0], BlockKind::Table { head, rows, .. }
+            if head.len() == 1 && rows.is_empty()));
+
+        assert_eq!(code_of("| a | b |\n| c |\n|---|---|\n"), ("bad-table", 2));
+        assert_eq!(code_of("| a |\n| c\n|---|\n"), ("bad-table", 2));
+        // Without a delimiter row, lines of pipes are text.
+        assert!(matches!(
+            kinds("| a |\n| b |\n")[0],
+            BlockKind::Paragraph(_)
+        ));
+    }
+
+    #[test]
+    fn many_lines_of_pipes_with_no_delimiter_row_are_read_once() {
+        let started = std::time::Instant::now();
+        let src = "| a |\n".repeat(200_000);
+        assert_eq!(kinds(&src).len(), 1);
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn many_lines_deep_in_or_far_in_are_read_once() {
+        let started = std::time::Instant::now();
+        let deep = format!("{}a\n", "   > ".repeat(30)).repeat(20_000);
+        assert_eq!(kinds(&deep).len(), 1);
+        let on = format!("{}a\n{}", "> ".repeat(30), "        b\n".repeat(100_000));
+        assert_eq!(kinds(&on).len(), 1);
+        let steps: String = (0..30)
+            .map(|depth| format!("{}- a\n", "  ".repeat(depth)))
+            .collect();
+        assert_eq!(kinds(&steps.repeat(5_000)).len(), 1);
+        let far = format!("a\n{}b", " ".repeat(1_000_000));
+        assert_eq!(kinds(&far).len(), 1);
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn many_attribute_blocks_that_fail_do_not_slow_a_row_down() {
+        let started = std::time::Instant::now();
+        for piece in ["| {a=\"", "| {.a ", "| {a=\"x\" ", "| {"] {
+            let row = piece.repeat(20_000);
+            let src = format!("| a |\n|---|\n{row}\n");
+            assert_eq!(parse_body(&src, 1).unwrap_err().code, "bad-table");
+        }
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn directives_nest_and_skip_code() {
+        let src = "::: note {.warn}\n::: figure\ntext\n:::\n```\n:::\n```\n:::\n:: page-break {after=2}\n::not a directive";
+        let blocks = kinds(src);
+        let BlockKind::Directive {
+            name,
+            attrs,
+            children,
+        } = &blocks[0]
+        else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(
+            (name.as_str(), attrs.classes.as_slice()),
+            ("note", ["warn".to_string()].as_slice())
+        );
+        assert!(
+            matches!(&children[0].kind, BlockKind::Directive { name, children, .. } if name == "figure" && children.len() == 1)
+        );
+        assert!(matches!(&children[1].kind, BlockKind::Code { text, .. } if text == ":::"));
+        assert!(
+            matches!(&blocks[1], BlockKind::Directive { name, attrs, children } if name == "page-break" && attrs.pairs.len() == 1 && children.is_empty())
+        );
+        assert_eq!(blocks[2], para("::not a directive"));
+    }
+
+    #[test]
+    fn errors_carry_code_and_line() {
+        assert_eq!(code_of("text\n\n```\ncode"), ("unclosed-fence", 3));
+        assert_eq!(code_of("::: note\ntext"), ("unclosed-directive", 1));
+        assert_eq!(code_of("text\n\n:::"), ("bad-directive", 3));
+        assert_eq!(code_of("::: Not Valid"), ("bad-directive", 1));
+        assert_eq!(code_of("    indented code"), ("bad-indent", 1));
+        assert_eq!(code_of("a\n\n    b"), ("bad-indent", 3));
+        assert_eq!(code_of("- a\n\n      b"), ("bad-indent", 3));
+        assert_eq!(code_of("-     five spaces"), ("bad-indent", 1));
+        assert_eq!(code_of("\ta"), ("bad-indent", 1));
+        assert_eq!(code_of("  \ta"), ("bad-indent", 1));
+        assert_eq!(code_of("-\t\ta"), ("bad-indent", 1));
+        assert_eq!(code_of(">\t\ta"), ("bad-indent", 1));
+        assert_eq!(code_of("- a\n\n\t\tb"), ("bad-indent", 3));
+        assert_eq!(code_of("| a | b |\n|---|\n"), ("bad-table", 1));
+        assert_eq!(code_of("| a |\n|---|\n| 1 | 2 |"), ("bad-table", 3));
+        assert_eq!(code_of("| a |\n|---|\n| 1"), ("bad-table", 3));
+        assert_eq!(code_of(&"> ".repeat(40)).0, "too-deep");
+    }
+}

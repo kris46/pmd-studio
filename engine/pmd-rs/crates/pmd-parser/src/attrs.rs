@@ -1,0 +1,229 @@
+use crate::ast::Attrs;
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+fn is_key(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Parses a whole `{#id .class key=value key="quoted value"}` block.
+pub(crate) fn parse_attrs(s: &str) -> Option<Attrs> {
+    let (attrs, end) = parse_attrs_at(s)?;
+    (end == s.len()).then_some(attrs)
+}
+
+/// Parses the attribute block that `s` starts with, and returns it with the
+/// offset after its closing brace. The block is on one line.
+///
+/// Parsing stops at the first thing that is not attribute syntax, so a failed
+/// attempt costs no more than the valid text before it.
+pub(crate) fn parse_attrs_at(s: &str) -> Option<(Attrs, usize)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'{') {
+        return None;
+    }
+    let mut attrs = Attrs::default();
+    let mut i = 1;
+    loop {
+        while b.get(i) == Some(&b' ') {
+            i += 1;
+        }
+        if *b.get(i)? == b'}' {
+            break;
+        }
+        let start = i;
+        while !matches!(*b.get(i)?, b' ' | b'=' | b'}' | b'\n') {
+            i += 1;
+        }
+        let word = &s[start..i];
+        if b[i] == b'=' {
+            if !is_key(word) {
+                return None;
+            }
+            i += 1;
+            let value = if b.get(i) == Some(&b'"') {
+                i += 1;
+                let mut value = String::new();
+                loop {
+                    match *b.get(i)? {
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        b'\n' => return None,
+                        b'\\' if matches!(b.get(i + 1), Some(b'"' | b'\\')) => {
+                            value.push(b[i + 1] as char);
+                            i += 2;
+                        }
+                        _ => {
+                            let c = s[i..].chars().next()?;
+                            value.push(c);
+                            i += c.len_utf8();
+                        }
+                    }
+                }
+                if !matches!(*b.get(i)?, b' ' | b'}') {
+                    return None;
+                }
+                value
+            } else {
+                let from = i;
+                while !matches!(*b.get(i)?, b' ' | b'}') {
+                    if matches!(b[i], b'"' | b'{' | b'\n') {
+                        return None;
+                    }
+                    i += 1;
+                }
+                if i == from {
+                    return None;
+                }
+                s[from..i].to_string()
+            };
+            attrs.pairs.push((word.to_string(), value));
+        } else if let Some(id) = word.strip_prefix('#') {
+            if !is_name(id) || attrs.id.is_some() {
+                return None;
+            }
+            attrs.id = Some(id.to_string());
+        } else {
+            let class = word.strip_prefix('.')?;
+            if !is_name(class) {
+                return None;
+            }
+            attrs.classes.push(class.to_string());
+        }
+    }
+    // Keys are unique. Sorting finds a repeat without comparing every pair.
+    let mut keys: Vec<&str> = attrs.pairs.iter().map(|(key, _)| key.as_str()).collect();
+    keys.sort_unstable();
+    if keys.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
+    Some((attrs, i + 1))
+}
+
+/// Splits `Title {#id}` into its text and attributes. Text without a valid
+/// trailing attribute block is returned whole.
+pub(crate) fn split_trailing_attrs(s: &str) -> (&str, Attrs) {
+    if !s.ends_with('}') {
+        return (s, Attrs::default());
+    }
+    // The first brace from which the rest of the line is one block. A try
+    // that fails stops at the first thing that is not attribute syntax.
+    let bytes = s.as_bytes();
+    for open in (0..bytes.len()).filter(|&i| bytes[i] == b'{') {
+        if (open == 0 || bytes[open - 1] == b' ')
+            && let Some(attrs) = parse_attrs(&s[open..])
+        {
+            return (s[..open].trim_end(), attrs);
+        }
+    }
+    (s, Attrs::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ids_classes_and_pairs() {
+        let attrs =
+            parse_attrs(r#"{#fig-1 .wide .dark width=50% title="A \"quoted\" title"}"#).unwrap();
+        assert_eq!(attrs.id.as_deref(), Some("fig-1"));
+        assert_eq!(attrs.classes, ["wide", "dark"]);
+        assert_eq!(
+            attrs.pairs,
+            [
+                ("width".to_string(), "50%".to_string()),
+                ("title".to_string(), "A \"quoted\" title".to_string())
+            ]
+        );
+        assert_eq!(parse_attrs("{}"), Some(Attrs::default()));
+        assert_eq!(
+            parse_attrs(r#"{k="a } b"}"#).unwrap().pairs,
+            [("k".to_string(), "a } b".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_block_ends_at_its_closing_brace() {
+        let (attrs, end) = parse_attrs_at("{.a k=v} and more}").unwrap();
+        assert_eq!((attrs.classes.len(), attrs.pairs.len(), end), (1, 1, 8));
+        assert_eq!(parse_attrs_at("x{.a}"), None);
+    }
+
+    #[test]
+    fn many_keys_are_checked_quickly() {
+        let keys: String = (0..50_000).map(|n| format!("k{n}=1 ")).collect();
+        assert!(parse_attrs(&format!("{{{keys}}}")).is_some());
+        assert!(parse_attrs(&format!("{{{keys}k7=2}}")).is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_blocks() {
+        for bad in [
+            "{#a #b}",
+            "{word}",
+            "{k=}",
+            "{k=\"open}",
+            "{k=1 k=2}",
+            "{#}",
+            "#a",
+            "{k=a{b}",
+            "{k=a}b}",
+            "{.a}{.b}",
+            "{.a",
+            "{k=\"a\nb\"}",
+        ] {
+            assert_eq!(parse_attrs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn splits_only_valid_trailing_blocks() {
+        let (text, attrs) = split_trailing_attrs("Results {#results}");
+        assert_eq!((text, attrs.id.as_deref()), ("Results", Some("results")));
+        assert_eq!(
+            split_trailing_attrs("Sets like {a, b}").0,
+            "Sets like {a, b}"
+        );
+    }
+
+    #[test]
+    fn a_heading_block_starts_at_the_first_brace_that_reads_to_the_end() {
+        let split = |s| {
+            let (text, attrs) = split_trailing_attrs(s);
+            (text, attrs.id, attrs.pairs)
+        };
+        let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        // A brace in a quoted value does not start the block.
+        assert_eq!(
+            split(r#"Sets {#s k="a {b} c"}"#),
+            ("Sets", Some("s".to_string()), pair("k", "a {b} c"))
+        );
+        assert_eq!(split(r#"T {k="{.x}"}"#), ("T", None, pair("k", "{.x}")));
+        // Braces before the block are text.
+        assert_eq!(
+            split("GET /users/{id} {#get}"),
+            ("GET /users/{id}", Some("get".to_string()), vec![])
+        );
+        assert_eq!(split("{.a} {#b}"), ("{.a}", Some("b".to_string()), vec![]));
+        // With no space before it, a brace starts nothing.
+        assert_eq!(split("a{#b}").0, "a{#b}");
+        assert_eq!(split(r#"T {k="a"} x{.b}"#).0, r#"T {k="a"} x{.b}"#);
+    }
+
+    #[test]
+    fn many_braces_that_start_no_block_do_not_slow_a_heading_down() {
+        let line = format!("{}}}", r#"{k=" {k=\" "#.repeat(40_000));
+        assert_eq!(split_trailing_attrs(&line).0, line);
+        let line = format!("{}{{}}x}}", "{.a} {k=v ".repeat(40_000));
+        assert_eq!(split_trailing_attrs(&line).0, line);
+    }
+}

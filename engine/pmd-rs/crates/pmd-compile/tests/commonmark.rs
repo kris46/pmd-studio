@@ -1,0 +1,521 @@
+//! The body against CommonMark, on the examples of the CommonMark
+//! specification: how the parser reads each, beside a CommonMark reader, is
+//! recorded, and no line changes a block that is complete.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::{env, fs};
+
+use pmd_parser::{Align, Block, BlockKind, Inline, check, parse};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+
+fn folder() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/commonmark")
+}
+
+/// The Markdown of each example of `tests/commonmark/examples.txt`, in order.
+fn examples() -> Vec<String> {
+    let fence = "`".repeat(32);
+    let text = fs::read_to_string(folder().join("examples.txt")).unwrap();
+    let mut examples = Vec::new();
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        match &mut open {
+            None if line == format!("{fence} example") => open = Some(String::new()),
+            None => {}
+            Some(_) if line == fence => examples.extend(open.take()),
+            Some(example) => {
+                example.push_str(&line.replace('→', "\t"));
+                example.push('\n');
+            }
+        }
+    }
+    assert!(open.is_none());
+    examples
+}
+
+/// A file with `markdown` as its body.
+fn file(markdown: &str) -> String {
+    let body = markdown.strip_suffix('\n').unwrap_or(markdown);
+    format!("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n{body}\n%PMD:end\n")
+}
+
+/// A target, and its title after it if it has one.
+fn titled(target: &str, title: &str) -> String {
+    match title {
+        "" => quoted(target),
+        _ => format!("{} {}", quoted(target), quoted(title)),
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let text = text
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+        .replace('"', "\\\"");
+    format!("\"{text}\"")
+}
+
+/// Text that has come and is not written yet.
+fn flush(out: &mut String, text: &mut String) {
+    if !text.is_empty() {
+        write!(out, "t{} ", quoted(text)).unwrap();
+        text.clear();
+    }
+}
+
+/// What a CommonMark reader makes of `markdown`, written so that it can be
+/// compared with [`outline`]: the blocks, the inlines and the text. The
+/// alternative text of an image is the text of what the image holds, which is
+/// what a tree of PMD has for it.
+fn commonmark(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut text = String::new();
+    // How deep in an image the events are: 1 straight in it, 0 outside.
+    let mut image = 0usize;
+    // What is open: whether it is a list item, and whether a paragraph was
+    // opened for it. A CommonMark reader gives the text of an item of a tight
+    // list with no paragraph around it, and a tree of PMD has one.
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    for event in Parser::new_ext(markdown, Options::empty()) {
+        let inline = matches!(
+            &event,
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::InlineHtml(_)
+                | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. })
+        );
+        let block = matches!(
+            &event,
+            Event::Rule
+                | Event::Html(_)
+                | Event::Start(
+                    Tag::Paragraph
+                        | Tag::Heading { .. }
+                        | Tag::BlockQuote(_)
+                        | Tag::CodeBlock(_)
+                        | Tag::HtmlBlock
+                        | Tag::List(_)
+                        | Tag::Item
+                )
+        );
+        if let Some((true, paragraph)) = open.last_mut() {
+            if inline && !*paragraph {
+                *paragraph = true;
+                out.push_str("p[ ");
+            } else if *paragraph && (block || matches!(&event, Event::End(TagEnd::Item))) {
+                flush(&mut out, &mut text);
+                *paragraph = false;
+                out.push_str("] ");
+            }
+        }
+        match event {
+            Event::Text(part) => text.push_str(&part),
+            Event::SoftBreak => text.push('\n'),
+            Event::Code(part) if image > 0 => text.push_str(&part),
+            Event::Start(_) if image > 0 => image += 1,
+            Event::End(_) if image > 1 => image -= 1,
+            Event::Code(part) => {
+                flush(&mut out, &mut text);
+                write!(out, "c{} ", quoted(&part)).unwrap();
+            }
+            Event::HardBreak => {
+                flush(&mut out, &mut text);
+                out.push_str("br ");
+            }
+            Event::Rule => out.push_str("hr "),
+            Event::Html(part) | Event::InlineHtml(part) => {
+                flush(&mut out, &mut text);
+                write!(out, "html{} ", quoted(&part)).unwrap();
+            }
+            Event::Start(tag) => {
+                flush(&mut out, &mut text);
+                let item = matches!(tag, Tag::Item);
+                match tag {
+                    Tag::Paragraph => out.push_str("p[ "),
+                    Tag::Heading { level, .. } => write!(out, "h{}[ ", level as usize).unwrap(),
+                    Tag::BlockQuote(_) => out.push_str("quote[ "),
+                    Tag::CodeBlock(CodeBlockKind::Fenced(info)) => {
+                        write!(out, "code({})[ ", quoted(&info)).unwrap();
+                    }
+                    Tag::CodeBlock(CodeBlockKind::Indented) => out.push_str("code(\"\")[ "),
+                    Tag::HtmlBlock => out.push_str("htmlblock[ "),
+                    Tag::List(Some(start)) => write!(out, "ol{start}[ ").unwrap(),
+                    Tag::List(None) => out.push_str("ul[ "),
+                    Tag::Item => out.push_str("item[ "),
+                    Tag::Emphasis => out.push_str("em[ "),
+                    Tag::Strong => out.push_str("strong[ "),
+                    // The reader gives an e-mail address as it is written, and
+                    // CommonMark gives the link to it a target with `mailto:`.
+                    Tag::Link {
+                        link_type: LinkType::Email,
+                        dest_url,
+                        ..
+                    } => {
+                        write!(out, "a({})[ ", quoted(&format!("mailto:{dest_url}"))).unwrap();
+                    }
+                    Tag::Link {
+                        dest_url, title, ..
+                    } => {
+                        write!(out, "a({})[ ", titled(&dest_url, &title)).unwrap();
+                    }
+                    Tag::Image {
+                        dest_url, title, ..
+                    } => {
+                        write!(out, "img({})[ ", titled(&dest_url, &title)).unwrap();
+                        image = 1;
+                    }
+                    other => write!(out, "other({other:?})[ ").unwrap(),
+                }
+                open.push((item, false));
+            }
+            Event::End(_) => {
+                image = 0;
+                flush(&mut out, &mut text);
+                open.pop();
+                out.push_str("] ");
+            }
+            other => {
+                flush(&mut out, &mut text);
+                write!(out, "other({other:?}) ").unwrap();
+            }
+        }
+    }
+    flush(&mut out, &mut text);
+    out
+}
+
+/// The blocks of a body, written as [`commonmark`] writes what it reads.
+/// What only PMD has, a directive, is written as nothing CommonMark has.
+fn outline(blocks: &[Block]) -> String {
+    let mut out = String::new();
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Heading { level, content, .. } => {
+                write!(out, "h{level}[ {}] ", inlines(content)).unwrap();
+            }
+            BlockKind::Paragraph(content) => write!(out, "p[ {}] ", inlines(content)).unwrap(),
+            BlockKind::Code { info, text } => {
+                write!(out, "code({})[ ", quoted(info)).unwrap();
+                if !text.is_empty() {
+                    write!(out, "t{} ", quoted(&format!("{text}\n"))).unwrap();
+                }
+                out.push_str("] ");
+            }
+            BlockKind::Quote(children) => write!(out, "quote[ {}] ", outline(children)).unwrap(),
+            BlockKind::List { start, items } => {
+                match start {
+                    Some(start) => write!(out, "ol{start}[ ").unwrap(),
+                    None => out.push_str("ul[ "),
+                }
+                for item in items {
+                    write!(out, "item[ {}] ", outline(item)).unwrap();
+                }
+                out.push_str("] ");
+            }
+            BlockKind::Table { align, head, rows } => {
+                let align: Vec<&str> = align
+                    .iter()
+                    .map(|align| match align {
+                        Align::None => "none",
+                        Align::Left => "left",
+                        Align::Center => "center",
+                        Align::Right => "right",
+                    })
+                    .collect();
+                write!(out, "table({})[ ", align.join(",")).unwrap();
+                for (name, rows) in [("head", head), ("row", rows)] {
+                    for row in rows {
+                        write!(out, "{name}[ ").unwrap();
+                        for cell in &row.cells {
+                            write!(out, "cell[ {}] ", inlines(&cell.content)).unwrap();
+                        }
+                        out.push_str("] ");
+                    }
+                }
+                out.push_str("] ");
+            }
+            BlockKind::Rule => out.push_str("hr "),
+            BlockKind::Directive { .. } => out.push_str("directive "),
+        }
+    }
+    out
+}
+
+fn inlines(content: &[Inline]) -> String {
+    let mut out = String::new();
+    let mut text = String::new();
+    for inline in content {
+        match inline {
+            Inline::Text(part) => text.push_str(part),
+            Inline::SoftBreak => text.push('\n'),
+            other => {
+                flush(&mut out, &mut text);
+                match other {
+                    Inline::Code(code) => write!(out, "c{} ", quoted(code)).unwrap(),
+                    Inline::HardBreak => out.push_str("br "),
+                    Inline::Emph(content) => write!(out, "em[ {}] ", inlines(content)).unwrap(),
+                    Inline::Strong(content) => {
+                        write!(out, "strong[ {}] ", inlines(content)).unwrap();
+                    }
+                    Inline::Link {
+                        target,
+                        title,
+                        content,
+                    } => {
+                        let to = titled(target, title);
+                        write!(out, "a({to})[ {}] ", inlines(content)).unwrap();
+                    }
+                    Inline::Image { target, title, alt } => {
+                        write!(out, "img({})[ ", titled(target, title)).unwrap();
+                        if !alt.is_empty() {
+                            write!(out, "t{} ", quoted(alt)).unwrap();
+                        }
+                        out.push_str("] ");
+                    }
+                    _ => out.push_str("directive "),
+                }
+            }
+        }
+    }
+    flush(&mut out, &mut text);
+    out
+}
+
+/// How the parser reads one example: `refused` with the code of the error,
+/// or `same` or `other` as its tree is what the CommonMark reader gives or is
+/// not, with the code of the first rule of validity that the file breaks.
+fn reading(markdown: &str) -> String {
+    let file = file(markdown);
+    match parse(&file) {
+        Err(error) => format!("refused {}", error.code),
+        Ok(document) => {
+            let same = outline(&document.body) == commonmark(markdown);
+            let reading = if same { "same" } else { "other" };
+            match check(&document).first() {
+                Some(problem) => format!("{reading} {}", problem.code),
+                None => reading.to_string(),
+            }
+        }
+    }
+}
+
+/// `tests/commonmark/readings.txt` holds one line for each example. The
+/// examples that are read the same are what the body has of CommonMark, so a
+/// line that stops saying `same` is a step back. After a deliberate change to
+/// the parser, run the tests with `PMD_BLESS=1` to record the readings again.
+/// `PMD_SHOW=7,93` prints those examples with the two trees, to see where
+/// they part: run the test with `--nocapture`.
+#[test]
+fn every_example_is_read_as_recorded() {
+    let shown = env::var("PMD_SHOW").unwrap_or_default();
+    for number in shown.split(',').filter_map(|n| n.parse::<usize>().ok()) {
+        let example = &examples()[number - 1];
+        let ours = match parse(&file(example)) {
+            Ok(document) => outline(&document.body),
+            Err(error) => format!("refused {}", error.code),
+        };
+        println!(
+            "{number}: {example:?}\n  CommonMark {}\n  PMD        {ours}",
+            commonmark(example)
+        );
+    }
+    let readings: Vec<String> = examples().iter().map(|example| reading(example)).collect();
+    let count = |start: &str| readings.iter().filter(|r| r.starts_with(start)).count();
+    let valid = |word: &str| readings.iter().filter(|r| *r == word).count();
+    let mut record = format!(
+        "# How the parser reads each example of `examples.txt`, beside a CommonMark reader.\n\
+         # Written by the test `commonmark`. Of {}: read the same {}, read as something else {},\n\
+         # refused for their syntax {}. Of those that are read, {} are not valid, for the\n\
+         # rule that follows the word.\n",
+        readings.len(),
+        count("same"),
+        count("other"),
+        count("refused"),
+        count("same") + count("other") - valid("same") - valid("other"),
+    );
+    for (index, reading) in readings.iter().enumerate() {
+        writeln!(record, "{} {reading}", index + 1).unwrap();
+    }
+    let path = folder().join("readings.txt");
+    if env::var_os("PMD_BLESS").is_some() {
+        fs::write(&path, &record).unwrap();
+    }
+    let recorded = fs::read_to_string(&path).unwrap();
+    for (got, want) in record.lines().zip(recorded.lines()) {
+        assert_eq!(got, want, "the reading of an example differs");
+    }
+    assert_eq!(record.lines().count(), recorded.lines().count());
+}
+
+/// The parser has its own list of the characters that have a name. Each is
+/// read as the CommonMark reader reads it.
+#[test]
+fn every_named_character_is_read_the_same() {
+    let list = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pmd-parser/src/entities.txt");
+    let list = fs::read_to_string(list).unwrap();
+    let names: Vec<&str> = list
+        .lines()
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert_eq!(names.len(), 2125);
+    for name in names {
+        let markdown = format!("a&{name};b [c](d&{name};e)\n");
+        let file = file(&markdown);
+        let document = parse(&file).unwrap();
+        assert_eq!(outline(&document.body), commonmark(&markdown), "{name}");
+    }
+}
+
+/// Numbers to pick from, one after another, the same on every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % sides as u64) as usize
+    }
+}
+
+/// What a body is made up of: pieces that follow one another in any order,
+/// with a blank line between two of them or with none.
+const PIECES: [&str; 44] = [
+    "# A heading",
+    "## Another {#place}",
+    "A line of text.",
+    "More *text* with `code`\nover two lines.",
+    "text | with a bar",
+    "a line that ends with a backslash\\",
+    "| a | b |\n|:--|--:|\n| 1 | 2 |",
+    "| a | b |",
+    "|:--|--:|",
+    "| one cell |",
+    "- an item",
+    "A heading\n=========",
+    "Another one\nover two lines\n---",
+    "===",
+    "~~~\ncode\n```\n~~~~",
+    "3) an item with a parenthesis",
+    "***",
+    "_ _ _",
+    "* an item of another list",
+    "+ a third list\n+ with two items",
+    "- an item\n  more of the item\n\n  - an item inside",
+    "1. the first\n2. the second\n   more of it",
+    "2. the second",
+    "> a quote",
+    "> a quote\n>\n> - an item in a quote",
+    "---",
+    "```\ncode\n\n# no heading\n```",
+    "```text\n| a |\n```",
+    "::: note\nInside the note.\n\n- an item\n:::",
+    ":: page-break",
+    "![a picture](asset:picture)",
+    ":page{of=place}",
+    "  # A heading after two spaces",
+    "   > a quote after three\n > and more of it",
+    " - an item after one space\n   more of the item\n\n     - an item inside",
+    "  ```\n  code\n    more\n ```",
+    "a line\n      and one far in\n    # no heading",
+    "   ---",
+    "-\tan item after a tab\n\n\tand more of it",
+    ">\ta quote after a tab\n>\t- an item",
+    "\tfar in after a tab",
+    "- ```\n\tcode after a tab\n  ```",
+    " | a |\n  |---|\n   | 1 |",
+    "",
+];
+
+/// The body of a sample: the lines between its marker and the next one.
+fn body_of(name: &str) -> Vec<String> {
+    let path = format!(
+        "{}/../../spec/samples/{name}.pmd",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = fs::read_to_string(path).unwrap();
+    let lines = text.lines().skip_while(|line| *line != "%PMD:body").skip(1);
+    lines
+        .take_while(|line| !line.starts_with("%PMD:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    text.split('\n').map(str::to_string).collect()
+}
+
+/// The blocks that `lines` are read as, as the body of a file, if they are read.
+fn blocks(lines: &[String]) -> Option<Vec<Block>> {
+    let body = lines.join("\n");
+    let file = format!("%PMD-0.1\n%PMD:meta\ntitle: -\n%PMD:body\n{body}\n%PMD:end\n");
+    parse(&file).ok().map(|document| document.body)
+}
+
+/// A body can be shown while it arrives. Of the lines that have come, every
+/// block but the last is complete, and so is the last after a blank line,
+/// unless it is a list, which a blank line does not end. A complete block is
+/// in the whole body as it is in the part. A part that is not read, because a
+/// code block or a directive in it is open, shows nothing new.
+#[test]
+fn no_line_changes_a_block_that_is_complete() {
+    let mut bodies: Vec<Vec<String>> = ["minimal", "article", "report", "invoice", "form"]
+        .iter()
+        .map(|name| body_of(name))
+        .collect();
+    bodies.extend(
+        examples()
+            .iter()
+            .map(|example| lines_of(example.trim_end_matches('\n'))),
+    );
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..2000 {
+        let mut body = String::new();
+        for piece in 0..2 + dice.roll(7) {
+            if piece > 0 {
+                body.push_str(["\n", "\n\n"][dice.roll(2)]);
+            }
+            body.push_str(PIECES[dice.roll(PIECES.len())]);
+        }
+        bodies.push(lines_of(&body));
+    }
+
+    let (mut read, mut cuts) = (0, 0);
+    for body in &bodies {
+        let Some(whole) = blocks(body) else { continue };
+        read += 1;
+        for count in 1..body.len() {
+            let Some(part) = blocks(&body[..count]) else {
+                continue;
+            };
+            cuts += 1;
+            let list = matches!(
+                part.last(),
+                Some(Block {
+                    kind: BlockKind::List { .. },
+                    ..
+                })
+            );
+            let ended = body[count - 1].trim().is_empty() && !list;
+            let complete = if ended {
+                part.len()
+            } else {
+                part.len().saturating_sub(1)
+            };
+            assert!(
+                whole.len() >= complete && part[..complete] == whole[..complete],
+                "after {count} lines of:\n{}",
+                body.join("\n")
+            );
+        }
+    }
+    // Enough bodies are read, and cut at enough places, for this to say something.
+    assert!(
+        read > 1500 && cuts > 10000,
+        "{read} bodies read, cut at {cuts} places"
+    );
+}

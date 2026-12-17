@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PMD Studio — write Markdown, get real pages</title>
+<meta name="description" content="PMD Studio: a Markdown editor that lays your document out as real pages while you type, with the pmd reference engine. Export as PDF, SVG, PMD, HTML, Markdown or plain text.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="vendor/codemirror/codemirror.min.css">
+<link rel="stylesheet" href="css/studio.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="4" y="2.5" width="16" height="19" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <path d="M8 8h8M8 12h8M8 16h4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+    </svg>
+    <span class="brand-name">PMD&nbsp;<b>Studio</b></span>
+    <span class="brand-tag">Markdown in, pages out</span>
+  </div>
+  <div class="topbar-actions">
+    <button id="btnNew" class="btn ghost" type="button" title="Start a new document">New</button>
+    <button id="btnOpen" class="btn ghost" type="button" title="Open a .md file from your computer">Open…</button>
+    <input id="fileOpen" type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" hidden>
+    <span class="vsep" aria-hidden="true"></span>
+    <button id="btnExport" class="btn primary" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="exportMenu">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0-11l-4.2 4.2M12 3l4.2 4.2M4.5 16.5v2.8c0 1.2.9 2.2 2.1 2.2h10.8c1.2 0 2.1-1 2.1-2.2v-2.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      Export
+      <svg class="caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button id="btnHelp" class="btn ghost icon" type="button" title="Syntax guide (Ctrl+Space)" aria-label="Syntax guide">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 9.2c0-1.6 1.2-2.7 2.7-2.7 1.5 0 2.7 1.1 2.7 2.6 0 .9-.4 1.5-1.1 2.1-1 .8-1.6 1.3-1.6 2.6v.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="18.6" r="1.4" fill="currentColor"/></svg>
+    </button>
+    <button id="btnTheme" class="btn ghost icon" type="button" title="Light or dark (Ctrl+Shift+L)" aria-label="Switch theme">
+      <svg class="theme-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.2 5.2l1.7 1.7M17.1 17.1l1.7 1.7M18.8 5.2l-1.7 1.7M6.9 17.1l-1.7 1.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <svg class="theme-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13.6A8.4 8.4 0 0 1 10.4 4a8.4 8.4 0 1 0 9.6 9.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="split" class="split">
+  <section class="pane pane-editor" id="paneEditor" aria-label="Markdown editor">
+    <div class="toolbar" role="toolbar" aria-label="Formatting">
+      <button class="tbtn" data-act="bold" title="Bold (Ctrl+B)" aria-label="Bold"><b>B</b></button>
+      <button class="tbtn" data-act="italic" title="Italic (Ctrl+I)" aria-label="Italic"><i>I</i></button>
+      <button class="tbtn mono" data-act="code" title="Code span (Ctrl+`)" aria-label="Code span">&lt;/&gt;</button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-act="h1" title="Heading 1">H1</button>
+      <button class="tbtn" data-act="h2" title="Heading 2">H2</button>
+      <button class="tbtn" data-act="h3" title="Heading 3">H3</button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-act="ulist" title="Bullet list" aria-label="Bullet list">
+        <svg viewBox="0 0 24 24"><path d="M4.6 6.4h1.6M4.6 12h1.6M4.6 17.6h1.6M9.4 6.4H20M9.4 12H20M9.4 17.6H20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+      <button class="tbtn" data-act="olist" title="Numbered list" aria-label="Numbered list">
+        <svg viewBox="0 0 24 24"><path d="M10 6.4h10M10 12h10M10 17.6h10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M4.2 5.2l1.4-.8v4M3.6 16.1c.2-.8.8-1.3 1.5-1.3.9 0 1.5.6 1.5 1.3 0 1.5-3 2-3 3.9h3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="tbtn" data-act="quote" title="Quote" aria-label="Quote">
+        <svg viewBox="0 0 24 24"><path d="M5.5 7.5c2.2 0 3.7 1.8 3.7 4.2 0 2.8-2.2 5.3-5 5.8M14 7.5c2.2 0 3.7 1.8 3.7 4.2 0 2.8-2.2 5.3-5 5.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <span class="tsep"></span>
+      <button class="tbtn" data-act="link" title="Link (Ctrl+K)" aria-label="Link">
+        <svg viewBox="0 0 24 24"><path d="M10.6 13.4a4.4 4.4 0 0 0 6.5.4l2.6-2.6a4.4 4.4 0 0 0-6.2-6.2l-1.5 1.5M13.4 10.6a4.4 4.4 0 0 0-6.5-.4l-2.6 2.6a4.4 4.4 0 0 0 6.2 6.2l1.5-1.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+      <button class="tbtn" data-act="image" title="Insert image — the file is embedded in the document" aria-label="Insert image">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="8.6" cy="10" r="1.7" fill="currentColor"/><path d="M4.5 17.2l4.8-4.8 3.2 3.2 3-3 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <input id="fileImage" type="file" accept="image/png,image/jpeg,image/svg+xml" hidden multiple>
+      <span class="tsep"></span>
+      <button class="tbtn mono" data-act="codeblock" title="Code block" aria-label="Code block">{ }</button>
+      <button class="tbtn" data-act="table" title="Table" aria-label="Table">
+        <svg viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 10h16M10 10v8.5M4 14.5h16" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+      </button>
+      <button class="tbtn" data-act="rule" title="Divider line" aria-label="Divider line">
+        <svg viewBox="0 0 24 24"><path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="1.5 4"/></svg>
+      </button>
+    </div>
+    <div class="editor-host" id="editorHost"></div>
+  </section>
+
+  <div class="divider" id="divider" role="separator" tabindex="0"
+       aria-label="Editor and preview split" aria-orientation="vertical"
+       aria-valuemin="22" aria-valuemax="78" aria-valuenow="50">
+    <span class="grip" aria-hidden="true"></span>
+  </div>
+
+  <section class="pane pane-preview" id="panePreview" aria-label="Document preview">
+    <div class="preview-bar">
+      <div class="zoom-group" role="group" aria-label="Zoom">
+        <button id="zoomOut" class="btn ghost icon sm" type="button" title="Zoom out" aria-label="Zoom out">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 15.5L20 20M7.5 10.5h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+        <button id="zoomLabel" class="btn ghost sm zoom-label" type="button" title="Fit to width">100%</button>
+        <button id="zoomIn" class="btn ghost icon sm" type="button" title="Zoom in" aria-label="Zoom in">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 15.5L20 20M7.5 10.5h6M10.5 7.5v6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <span id="pageLabel" class="page-label">Page 1 of 1</span>
+      <span id="pendingBadge" class="pending-badge" hidden>Preview pending — the document needs a fix</span>
+    </div>
+    <div class="desk" id="desk">
+      <div class="pages" id="pages"></div>
+    </div>
+  </section>
+</main>
+
+<footer class="statusbar">
+  <div class="status-left">
+    <span id="saveState" class="save-state">Opening…</span>
+  </div>
+  <div class="status-right">
+    <button id="problemChip" class="problem-chip" type="button" hidden aria-haspopup="true" aria-expanded="false" aria-controls="problemList"></button>
+    <span id="cursorPos" class="stat">Ln 1, Col 1</span>
+    <span id="charCount" class="stat">0 chars</span>
+  </div>
+</footer>
+
+<div id="problemList" class="problem-list" hidden></div>
+
+<div id="exportMenu" class="menu" hidden>
+  <button class="menu-hero" data-act="pdf" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2.8h7L18.8 7.6V20a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 20V4.4A1.6 1.6 0 0 1 7 2.8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M13.8 3v5h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M7 2.8v4.3h5.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.4 13h7.2M8.4 16.5h4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    <span class="menu-hero-text"><b>PDF document</b><small>True A4 pages, fonts embedded — exactly what you see</small></span>
+    <span class="menu-hero-dot" aria-hidden="true"></span>
+  </button>
+  <div class="menu-rule"></div>
+  <button class="menu-item" data-act="svg" type="button"><b>SVG</b><small>the page in view, as vector art</small></button>
+  <button class="menu-item" data-act="pmd" type="button"><b>PMD</b><small>Portable Markdown — the engine's own format</small></button>
+  <button class="menu-item" data-act="html" type="button"><b>HTML</b><small>one self-contained file, all pages inline</small></button>
+  <button class="menu-item" data-act="md" type="button"><b>Markdown</b><small>your source, as a .md file</small></button>
+  <button class="menu-item" data-act="txt" type="button"><b>Plain text</b><small>no markup, lists and tables kept readable</small></button>
+</div>
+
+<div id="helpOverlay" class="overlay" hidden>
+  <div class="sheet help-sheet" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+    <header class="help-head">
+      <h2 id="helpTitle">Markdown syntax guide</h2>
+      <p class="help-sub">Everything this editor understands. Click a card to insert it at the cursor.</p>
+      <div class="help-search">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 15.5L20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <input id="helpSearch" type="search" placeholder="Search syntax…" autocomplete="off">
+      </div>
+      <button id="helpClose" class="btn ghost icon" type="button" title="Close (Esc)" aria-label="Close">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </header>
+    <div class="help-body" id="helpBody"></div>
+    <footer class="help-foot">
+      <span><kbd>Ctrl</kbd>+<kbd>Space</kbd> toggle this guide</span>
+      <span><kbd>Ctrl</kbd>+<kbd>S</kbd> save</span>
+      <span><kbd>Ctrl</kbd>+<kbd>B</kbd> / <kbd>Ctrl</kbd>+<kbd>I</kbd> bold / italic</span>
+      <span><kbd>Ctrl</kbd>+<kbd>K</kbd> link</span>
+      <span><kbd>Esc</kbd> close</span>
+    </footer>
+  </div>
+</div>
+
+<div id="engineError" class="engine-error" hidden>
+  <div class="engine-error-card">
+    <h2>The engine could not start</h2>
+    <p id="engineErrorText">Something went wrong while loading the layout engine. Your draft is safe in this browser.</p>
+    <button onclick="location.reload()" class="btn primary" type="button">Reload</button>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="vendor/codemirror/codemirror.min.js"></script>
+<script src="vendor/codemirror/mode-markdown.min.js"></script>
+<script src="vendor/codemirror/continuelist.min.js"></script>
+<script type="module" src="js/studio.js"></script>
+</body>
+</html>

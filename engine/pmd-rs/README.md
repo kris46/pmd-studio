@@ -1,0 +1,88 @@
+# pmd-rs
+
+The reference implementation of [Portable Markdown](https://github.com/portable-markdown/spec) (PMD) in Rust: a parser and checker, the layout rules, export to PDF and SVG, and a compiler from Markdown.
+
+## Crates
+
+| Crate | What it does |
+|:--|:--|
+| `pmd-parser` | Reads a PMD file, checks that it is valid, and reads and writes the layout section. It has no dependencies. |
+| `pmd-style` | Reads the style section and works out the style of each element. |
+| `pmd-layout` | Lays a document out on pages, records and confirms the layout section, and writes the pages as PDF or SVG. |
+| `pmd-compile` | Compiles a Markdown file to a PMD file. |
+| `pmd-cli` | The `pmd` command. |
+| `pmd-web` | The same code as a WebAssembly module, for viewers on the web. |
+
+## The specification
+
+The specification and the sample documents are in the `spec` directory, which is the [`spec`](https://github.com/portable-markdown/spec) repository as a submodule. The tests read the samples from there, so clone with it:
+
+```
+git clone --recurse-submodules git@github.com:portable-markdown/pmd-rs.git
+```
+
+In a clone without it, run `git submodule update --init`.
+
+## Use
+
+```
+cargo run --release -p pmd-cli -- <command> <file> [<output>] [<name>=<value>...]
+```
+
+| Command | What it does |
+|:--|:--|
+| `check` | Reports whether the file is valid PMD. If it has a layout section, also whether that is the layout of the document. |
+| `json` | Prints the document's structure as JSON. |
+| `layout` | Prints the layout section that the document's layout gives. |
+| `record` | Writes the file to `<output>` with its layout in the layout section. |
+| `pdf` | Writes the pages as the PDF file `<output>`. |
+| `svg` | Writes each page as an SVG file into the directory `<output>`. |
+| `recalc` | Writes the file to `<output>` with every cell that a formula is about holding what the formula gives. |
+| `fill` | Writes the file to `<output>` with each form field `<name>` holding `<value>`: `pmd fill form.pmd filled.pmd email=ada@example.org day-1=yes`. `<name>=` empties a field. |
+
+| `compile` | Writes a Markdown file as the PMD file `<output>`: `pmd compile notes.md notes.pmd`. A third argument is a style sheet to use in place of the built-in one. |
+
+`pdf` and `svg` paint from the layout section if the file has one, and write nothing unless it is the layout of the document: a section that no longer fits, after a change made by hand, would show what the document does not say. `pmd pdf --as-recorded <file> <output>`, and the same for `svg`, paints the section as it is and does not check it. `recalc` and `fill` record the layout again if the file has a layout section, and write nothing if the file they would write is not valid.
+
+## From Markdown
+
+`pmd compile notes.md notes.pmd` reads CommonMark with pipe tables and footnotes, and writes the same document in the stricter syntax of PMD: `#` headings, `*` emphasis, `-` bullets, links with their targets in place, exact indentation.
+
+- **Meta:** the front matter, between two `---` lines at the top, gives the meta entries. With no `title` there, the first heading of level 1 is the title.
+- **Images:** an image named by a path is embedded. An image at a URL is left as a link.
+- **Links:** a link to a heading by the name GitHub gives it, such as `#getting-started`, gives that heading its id. A link to another file is left as its text.
+- **Fonts:** the built-in style embeds the faces the text needs of Noto Serif and Noto Sans Mono, cut down to Latin text. A style sheet given as the third argument takes its place, and the font files it names with `url(<path>)` are embedded.
+- **What PMD has no syntax for:** HTML is kept as the text it is, apart from comments and `<br>`. So are strikethrough, task lists and math.
+
+What the compiler leaves out or changes is printed as a note with its line. A file that would not be valid PMD, or whose fonts lack a character of its text, is not written, and the error names the line of the Markdown.
+
+## On the web
+
+The `pmd-web` crate compiles to a WebAssembly module that imports nothing:
+
+```
+rustup target add wasm32-unknown-unknown
+cargo build -p pmd-web --target wasm32-unknown-unknown --release
+```
+
+The repository of the same name, [`pmd-web`](https://github.com/portable-markdown/pmd-web), builds on it: JavaScript that opens a file with the module, and the `<pmd-view>` element, which shows a file on a web page. The site at [portablemarkdown.com](https://portablemarkdown.com) is the [`site`](https://github.com/portable-markdown/site) repository.
+
+## Tests
+
+```
+cargo test
+```
+
+The layout of each sample is recorded in `crates/pmd-layout/tests/recorded`. After a deliberate change to the layout rules, record them again with `PMD_BLESS=1 cargo test -p pmd-layout recorded_layout`.
+
+How the parser reads each example of the CommonMark specification, beside a CommonMark reader, is recorded in `crates/pmd-compile/tests/commonmark/readings.txt`. After a deliberate change to the parser, record the readings again with `PMD_BLESS=1 cargo test -p pmd-compile --test commonmark`, and look at the lines that changed: one that no longer says `same` is a step back.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE).
+
+One file of the tests is not part of that. [`crates/pmd-compile/tests/commonmark/examples.txt`](crates/pmd-compile/tests/commonmark/examples.txt) holds the Markdown of the examples of the [CommonMark specification](https://spec.commonmark.org/) by John MacFarlane, which is under the [Creative Commons Attribution-ShareAlike 4.0 International License](https://creativecommons.org/licenses/by-sa/4.0/), and so is that file.
+
+The parser holds a table of the characters that Unicode 16.0.0 puts in its general categories of punctuation and of symbols, in [`crates/pmd-parser/src/unicode.rs`](crates/pmd-parser/src/unicode.rs). It comes from the Unicode Character Database, © Unicode, Inc., under the [Unicode License v3](https://www.unicode.org/license.txt).
+
+It also holds the names of characters of the [HTML Standard](https://html.spec.whatwg.org/multipage/named-characters.html), in [`crates/pmd-parser/src/entities.txt`](crates/pmd-parser/src/entities.txt). The standard is © WHATWG (Apple, Google, Mozilla, Microsoft), under the [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/).

@@ -1,0 +1,8 @@
+%PMD-0.1
+%PMD:meta
+title: Invalid sample
+%PMD:body
+A paragraph.
+
+    Four spaces start a code block in CommonMark, and nothing here.
+%PMD:end

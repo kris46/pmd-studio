@@ -1,0 +1,22 @@
+[package]
+name = "pmd-studio-wasm"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "The PMD Studio engine: Markdown in, pages and PDF out, as a WebAssembly module"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pmd-layout = { path = "../pmd-rs/crates/pmd-layout" }
+pmd-parser = { path = "../pmd-rs/crates/pmd-parser" }
+pmd-style = { path = "../pmd-rs/crates/pmd-style" }
+pmd-compile = { path = "../pmd-rs/crates/pmd-compile" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
